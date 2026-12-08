@@ -1,0 +1,300 @@
+// =====================================================================
+//  CHULETA CLIMB - estilo Hill Climb Racing con jerga panameña
+//  Hecho en C++ con raylib (https://www.raylib.com)
+//
+//  Controles:
+//    -> / D  : acelerar (en el aire inclina el carro hacia atrás)
+//    <- / A  : frenar / reversa (en el aire inclina hacia adelante)
+//    R       : reiniciar
+//    ESC     : salir
+//
+//  Compilar (Linux):
+//    g++ chuleta_climb.cpp -o chuleta_climb -lraylib -lm -lpthread -ldl
+//  Compilar (Windows con w64devkit / MinGW):
+//    g++ chuleta_climb.cpp -o chuleta_climb.exe -lraylib -lopengl32 -lgdi32 -lwinmm
+//  Compilar (Mac):
+//    g++ chuleta_climb.cpp -o chuleta_climb -lraylib -framework OpenGL \
+//        -framework Cocoa -framework IOKit -framework CoreVideo
+// =====================================================================
+
+#include "raylib.h"
+#include <cmath>
+#include <vector>
+#include <algorithm>
+
+static const int   W = 1000, H = 600;
+
+// ---- Fisica ----
+static const float G       = 900.f;   // gravedad (px/s^2)
+static const float K       = 420.f;   // dureza de la suspension
+static const float C       = 26.f;    // amortiguacion
+static const float ENGINE  = 260.f;   // fuerza del motor por rueda
+static const float ROLL    = 0.45f;   // resistencia al rodar
+static const float MU      = 1.5f;    // agarre de las llantas
+static const float WR      = 20.f;    // radio de rueda
+static const float INERTIA = 8000.f;  // inercia del carro
+static const float LEAN    = 22000.f; // torque de inclinacion en el aire
+
+// ---- Frases panameñas que van apareciendo en el mapa ----
+static const char* PHRASES[] = {
+    "¡Xuxa, estás explotao!",
+    "¡Qué xopa, mi pana!",
+    "¡Chuleta, qué vaina!",
+    "Juega vivo, mano",
+    "¡Dale pues, que no hay lío!",
+    "¡Corre, que se va la chiva!",
+    "¡Eres un duro, mi pana!",
+    "¡Ay, no joda!",
+    "Cógela suave, pelao",
+    "¡Cuidao con la loma!",
+    "¡Esto está full chévere!",
+    "¡Tá to' bien, mi pana!",
+    "¡Más rápido que un diablo rojo!",
+    "¡Xuxa, qué chuleta!",
+};
+static const int   NPHR       = sizeof(PHRASES) / sizeof(PHRASES[0]);
+static const float SIGN_START = 900.f;   // donde sale el primer letrero
+static const float SIGN_GAP   = 1100.f;  // distancia entre letreros
+
+// ---- Terreno: plano al inicio y cada vez mas dificil ----
+float Terrain(float x) {
+    float t   = std::min(1.f, std::max(0.f, (x - 400.f) / 7000.f));
+    float amp = 20.f + 80.f * t;
+    float s   = std::min(1.f, std::max(0.f, (x - 300.f) / 400.f)); // suaviza el arranque
+    float h   = amp * sinf(x * 0.0035f)
+              + 0.35f * amp * sinf(x * 0.0085f + 2.f)
+              + 0.12f * amp * sinf(x * 0.020f);
+    return 380.f + s * h;
+}
+float Slope(float x) { return (Terrain(x + 1.f) - Terrain(x - 1.f)) * 0.5f; }
+
+struct Car  { float x, y, vx, vy, a, w; };
+struct Coin { float x, y; bool taken; };
+
+static Car   car;
+static std::vector<Coin> coins;
+static float camX, camY;
+static int   balboas, nextSign, bestMeters;
+static float phraseTimer;
+static const char* phraseText;
+static bool  crashed;
+
+void Reset() {
+    car.x = 150.f;
+    car.y = Terrain(car.x) - WR - 18.f - 2.f;
+    car.vx = car.vy = car.a = car.w = 0.f;
+    camX = car.x - 280.f;
+    camY = car.y - 380.f;
+    balboas = 0; nextSign = 0; phraseTimer = 0.f; phraseText = ""; crashed = false;
+    coins.clear();
+    for (int i = 0; i < 600; i++) {
+        float cx = 600.f + i * 170.f + (i % 3) * 30.f;
+        coins.push_back({cx, Terrain(cx) - 70.f - 25.f * sinf((float)i), false});
+    }
+}
+
+// Devuelve cuantas ruedas tocan el suelo
+int Step(float dt, bool gas, bool brake) {
+    float ca = cosf(car.a), sa = sinf(car.a);
+    float Fx = 0.f, Fy = G;           // masa = 1
+    float torque = 0.f;
+    int grounded = 0;
+
+    for (int i = 0; i < 2; i++) {
+        float lx = (i == 0) ? -42.f : 42.f, ly = 18.f;
+        float rx = lx * ca - ly * sa;
+        float ry = lx * sa + ly * ca;
+        float wx = car.x + rx, wy = car.y + ry;
+        float pen = wy + WR - Terrain(wx);
+        if (pen <= 0.f) continue;
+        grounded++;
+
+        float s = Slope(wx), len = sqrtf(1.f + s * s);
+        float nx = s / len, ny = -1.f / len;   // normal (hacia arriba)
+        float tx = 1.f / len, ty = s / len;    // tangente
+        float depth = pen / len;
+
+        float vwx = car.vx - car.w * ry;
+        float vwy = car.vy + car.w * rx;
+        float vn = vwx * nx + vwy * ny;
+        float vt = vwx * tx + vwy * ty;
+
+        float fn = K * depth - C * vn;
+        if (fn < 0.f) fn = 0.f;
+
+        float ft = -ROLL * vt;
+        if (gas)   ft += ENGINE;
+        if (brake) ft += (vt > 20.f) ? -330.f : -ENGINE * 0.6f;
+        float maxF = MU * fn;
+        ft = std::max(-maxF, std::min(maxF, ft));
+
+        float fwx = fn * nx + ft * tx;
+        float fwy = fn * ny + ft * ty;
+        Fx += fwx; Fy += fwy;
+        torque += rx * fwy - ry * fwx;
+    }
+
+    if (grounded == 0) {  // control en el aire
+        if (gas)   torque -= LEAN;
+        if (brake) torque += LEAN;
+    }
+
+    car.vx += Fx * dt;
+    car.vy += Fy * dt;
+    car.w  += (torque / INERTIA) * dt;
+    car.w  *= (1.f - 0.8f * dt);
+    car.x  += car.vx * dt;
+    car.y  += car.vy * dt;
+    car.a  += car.w * dt;
+    return grounded;
+}
+
+int main() {
+    InitWindow(W, H, "Chuleta Climb - Hill Climb Panameño");
+    SetTargetFPS(60);
+    Reset();
+    bestMeters = 0;
+
+    while (!WindowShouldClose()) {
+        float dt = std::min(GetFrameTime(), 1.f / 30.f);
+
+        if (IsKeyPressed(KEY_R)) Reset();
+
+        bool gas   = IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D);
+        bool brake = IsKeyDown(KEY_LEFT)  || IsKeyDown(KEY_A);
+
+        if (!crashed) {
+            for (int i = 0; i < 4; i++) Step(dt / 4.f, gas, brake);
+
+            // Choque de la cabeza con el suelo
+            float ca = cosf(car.a), sa = sinf(car.a);
+            float hx = car.x + (-8.f) * ca - (-40.f) * sa;
+            float hy = car.y + (-8.f) * sa + (-40.f) * ca;
+            if (hy + 8.f > Terrain(hx)) crashed = true;
+
+            // Letreros con frases
+            while (car.x >= SIGN_START + nextSign * SIGN_GAP) {
+                phraseText  = PHRASES[nextSign % NPHR];
+                phraseTimer = 3.2f;
+                nextSign++;
+            }
+
+            // Monedas (balboas)
+            for (auto& c : coins) {
+                if (!c.taken && fabsf(c.x - car.x) < 45.f && fabsf(c.y - car.y) < 55.f) {
+                    c.taken = true; balboas++;
+                }
+            }
+
+            int meters = (int)((car.x - 150.f) / 30.f);
+            if (meters > bestMeters) bestMeters = meters;
+        }
+        if (phraseTimer > 0.f) phraseTimer -= dt;
+
+        // Camara suave
+        camX = car.x - 280.f;
+        camY += ((car.y - 380.f) - camY) * std::min(1.f, 3.f * dt);
+
+        // ================= DIBUJO =================
+        BeginDrawing();
+        DrawRectangleGradientV(0, 0, W, H, Color{110, 190, 240, 255}, Color{220, 240, 255, 255});
+        DrawCircle(850, 90, 45, Color{255, 220, 90, 255});
+
+        // Montañas de fondo (parallax)
+        for (int sx = 0; sx < W; sx += 8) {
+            float mh = 330.f + 55.f * sinf((sx + camX * 0.25f) * 0.006f)
+                             + 20.f * sinf((sx + camX * 0.25f) * 0.017f);
+            DrawRectangle(sx, (int)(mh - camY * 0.2f), 8, H, Color{120, 170, 140, 255});
+        }
+
+        // Suelo
+        for (int sx = 0; sx < W; sx += 2) {
+            int g = (int)(Terrain(camX + sx) - camY);
+            if (g > H) continue;
+            DrawRectangle(sx, g, 2, H - g + 1, Color{120, 80, 45, 255});
+            DrawRectangle(sx, g, 2, 8, Color{70, 170, 60, 255});
+        }
+
+        // Letreros con frases
+        int kStart = std::max(0, (int)floorf((camX - 300.f - SIGN_START) / SIGN_GAP));
+        for (int k = kStart; ; k++) {
+            float wx = SIGN_START + k * SIGN_GAP;
+            if (wx - camX > W + 300.f) break;
+            float sx = wx - camX, g = Terrain(wx) - camY;
+            const char* txt = PHRASES[k % NPHR];
+            int tw = MeasureText(txt, 20);
+            DrawRectangle((int)sx - 3, (int)g - 100, 6, 100, Color{90, 60, 30, 255});
+            DrawRectangle((int)(sx - tw / 2 - 10), (int)g - 135, tw + 20, 36, Color{240, 200, 90, 255});
+            DrawRectangleLines((int)(sx - tw / 2 - 10), (int)g - 135, tw + 20, 36, Color{90, 60, 30, 255});
+            DrawText(txt, (int)(sx - tw / 2), (int)g - 127, 20, Color{60, 30, 10, 255});
+        }
+
+        // Monedas
+        for (auto& c : coins) {
+            float sx = c.x - camX, sy = c.y - camY;
+            if (c.taken || sx < -30 || sx > W + 30) continue;
+            DrawCircle((int)sx, (int)sy, 12, GOLD);
+            DrawCircleLines((int)sx, (int)sy, 12, ORANGE);
+            DrawText("B", (int)sx - 4, (int)sy - 8, 16, Color{140, 90, 0, 255});
+        }
+
+        // Carro (diablo rojo)
+        {
+            float ca = cosf(car.a), sa = sinf(car.a);
+            float deg = car.a * RAD2DEG;
+            auto L2W = [&](float lx, float ly) {
+                return Vector2{car.x + lx * ca - ly * sa - camX,
+                               car.y + lx * sa + ly * ca - camY};
+            };
+            Vector2 p = L2W(0, 0), p2 = L2W(-8, -20), ph = L2W(-8, -40);
+            DrawRectanglePro(Rectangle{p.x, p.y, 110, 26}, Vector2{55, 13}, deg, Color{210, 40, 40, 255});
+            Vector2 stripe = L2W(0, 2);
+            DrawRectanglePro(Rectangle{stripe.x, stripe.y, 110, 5}, Vector2{55, 2.5f}, deg, Color{250, 210, 60, 255});
+            DrawRectanglePro(Rectangle{p2.x, p2.y, 56, 22}, Vector2{28, 11}, deg, Color{150, 25, 25, 255});
+            DrawCircleV(ph, 9, Color{240, 190, 150, 255});
+            DrawCircleV(L2W(-5, -43), 3, Color{30, 30, 30, 255}); // gorra
+
+            for (int i = 0; i < 2; i++) {
+                Vector2 wp = L2W(i == 0 ? -42.f : 42.f, 18.f);
+                float rot = (car.x / WR);
+                DrawCircleV(wp, WR, Color{25, 25, 25, 255});
+                DrawCircleV(wp, WR * 0.5f, Color{170, 170, 170, 255});
+                DrawLineEx(wp, Vector2{wp.x + cosf(rot) * WR * 0.9f, wp.y + sinf(rot) * WR * 0.9f},
+                           3.f, Color{70, 70, 70, 255});
+            }
+        }
+
+        // HUD
+        int meters = std::max(0, (int)((car.x - 150.f) / 30.f));
+        DrawText(TextFormat("Distancia: %d m", meters), 20, 15, 24, DARKGRAY);
+        DrawText(TextFormat("Balboas: B/. %d", balboas), 20, 45, 24, Color{150, 100, 0, 255});
+        DrawText(TextFormat("Mejor: %d m", bestMeters), 20, 75, 20, DARKGRAY);
+
+        if (meters < 6 && !crashed)
+            DrawText("-> acelerar     <- frenar / reversa     (en el aire inclinas el carro)",
+                     220, H - 40, 20, DARKGRAY);
+
+        // Banner de la frase
+        if (phraseTimer > 0.f) {
+            float al = std::min(1.f, phraseTimer / 0.6f);
+            int tw = MeasureText(phraseText, 40);
+            DrawRectangleRounded(Rectangle{(float)(W - tw) / 2 - 24, 110.f, (float)tw + 48, 70.f},
+                                 0.3f, 8, Fade(BLACK, 0.55f * al));
+            DrawText(phraseText, (W - tw) / 2, 128, 40, Fade(YELLOW, al));
+        }
+
+        if (crashed) {
+            const char* m1 = "¡Chuleta, te volcaste!";
+            const char* m2 = "Pulsa R para reintentar, mano";
+            DrawRectangle(0, 200, W, 160, Fade(BLACK, 0.6f));
+            DrawText(m1, (W - MeasureText(m1, 50)) / 2, 220, 50, RED);
+            DrawText(m2, (W - MeasureText(m2, 26)) / 2, 290, 26, RAYWHITE);
+            DrawText(TextFormat("%d m  |  B/. %d", meters, balboas),
+                     (W - MeasureText(TextFormat("%d m  |  B/. %d", meters, balboas), 24)) / 2,
+                     325, 24, GOLD);
+        }
+        EndDrawing();
+    }
+    CloseWindow();
+    return 0;
+}

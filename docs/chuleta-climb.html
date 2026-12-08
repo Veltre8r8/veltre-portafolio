@@ -1,0 +1,350 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Chuleta Climb</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lilita+One&family=Nunito:wght@500;700&display=swap">
+<style>
+  /* Layout: una sola pantalla de juego, canvas arriba y pedales abajo (estilo Hill Climb). */
+  :root {
+    --bg: #10202b;
+    --panel: #182d3b;
+    --ink: #f4ead2;
+    --muted: #9fb3bf;
+    --accent: #f2b632;
+    --gas: #2f9e5b;
+    --brake: #c8402f;
+    --display: 'Lilita One', Impact, 'Arial Black', sans-serif;
+    --body: 'Nunito', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    color-scheme: dark;
+  }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--body);
+    padding-block: 16px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  .wrap { max-width: 1000px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
+  h1 { margin: 0; font-family: var(--display); font-weight: 400; font-size: 1.9rem; letter-spacing: .02em; color: var(--accent); text-wrap: balance; }
+  header p { margin: 0; color: var(--muted); font-size: .95rem; }
+  canvas { display: block; width: 100%; max-width: 100%; aspect-ratio: 10 / 6; border-radius: 10px; background: #6ebef0; touch-action: none; }
+  .pedals { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .pedals button {
+    min-width: 0; height: 76px; border: 0; border-radius: 14px; color: #fff;
+    font-family: var(--display); font-size: 1.6rem; letter-spacing: .04em;
+    touch-action: none; user-select: none; -webkit-user-select: none; cursor: pointer;
+  }
+  #brake { background: var(--brake); }
+  #gas { background: var(--gas); }
+  .pedals button.on { filter: brightness(1.3); transform: translateY(2px); }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  .help { margin: 0; color: var(--muted); font-size: .9rem; line-height: 1.5; }
+  .help b { color: var(--ink); font-weight: 700; }
+  .help button { font: inherit; color: var(--accent); background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>Chuleta Climb</h1>
+    <p>Sube las lomas, junta balboas y lee los letreros.</p>
+  </header>
+  <canvas id="game" aria-label="Juego Chuleta Climb"></canvas>
+  <div class="pedals">
+    <button id="brake" type="button">FRENO</button>
+    <button id="gas" type="button">GAS</button>
+  </div>
+  <p class="help"><b>Teclado:</b> flecha derecha o D acelera, flecha izquierda o A frena y da reversa, R reinicia. En el aire, el gas inclina el carro hacia atrás y el freno hacia adelante. Si te volcaste, toca el juego o <button id="restart" type="button">reinicia aquí</button>.</p>
+</div>
+
+<script>
+(function () {
+  var W = 1000, H = 600;
+  var G = 900, K = 420, C = 26, ENGINE = 260, ROLL = 0.45, MU = 1.5, WR = 20, INERTIA = 8000, LEAN = 22000;
+  var SIGN_START = 900, SIGN_GAP = 1100;
+  var PHRASES = [
+    "¡Xuxa, estás explotao!",
+    "¡Qué xopa, mi pana!",
+    "¡Chuleta, qué vaina!",
+    "Juega vivo, mano",
+    "¡Dale pues, que no hay lío!",
+    "¡Corre, que se va la chiva!",
+    "¡Eres un duro, mi pana!",
+    "¡Ay, no joda!",
+    "Cógela suave, pelao",
+    "¡Cuidao con la loma!",
+    "¡Esto está full chévere!",
+    "¡Tá to' bien, mi pana!",
+    "¡Más rápido que un diablo rojo!",
+    "¡Xuxa, qué chuleta!"
+  ];
+  var DISPLAY = "'Lilita One', Impact, 'Arial Black', sans-serif";
+
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.scale(dpr, dpr);
+
+  function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+
+  function terrain(x) {
+    var t = clamp((x - 400) / 7000, 0, 1);
+    var amp = 20 + 80 * t;
+    var s = clamp((x - 300) / 400, 0, 1);
+    var h = amp * Math.sin(x * 0.0035) +
+            0.35 * amp * Math.sin(x * 0.0085 + 2) +
+            0.12 * amp * Math.sin(x * 0.020);
+    return 380 + s * h;
+  }
+  function slope(x) { return (terrain(x + 1) - terrain(x - 1)) * 0.5; }
+
+  var car, coins, camX, camY, balboas, nextSign, phraseTimer, phraseText, crashed, bestMeters = 0;
+  try { bestMeters = parseInt(localStorage.getItem('chuleta-best') || '0', 10) || 0; } catch (e) {}
+
+  function reset() {
+    car = { x: 150, y: terrain(150) - WR - 18 - 2, vx: 0, vy: 0, a: 0, w: 0 };
+    camX = car.x - 280; camY = car.y - 380;
+    balboas = 0; nextSign = 0; phraseTimer = 0; phraseText = ''; crashed = false;
+    coins = [];
+    for (var i = 0; i < 600; i++) {
+      var cx = 600 + i * 170 + (i % 3) * 30;
+      coins.push({ x: cx, y: terrain(cx) - 70 - 25 * Math.sin(i), taken: false });
+    }
+  }
+  reset();
+
+  // ---------- Entrada ----------
+  var keys = { gas: false, brake: false };
+  var touch = { gas: false, brake: false };
+  function keyHandler(down) {
+    return function (e) {
+      var k = e.key;
+      if (k === 'ArrowRight' || k === 'd' || k === 'D') { keys.gas = down; e.preventDefault(); }
+      else if (k === 'ArrowLeft' || k === 'a' || k === 'A') { keys.brake = down; e.preventDefault(); }
+      else if ((k === 'r' || k === 'R') && down) { reset(); }
+    };
+  }
+  window.addEventListener('keydown', keyHandler(true));
+  window.addEventListener('keyup', keyHandler(false));
+
+  function bindPedal(id, name) {
+    var el = document.getElementById(id);
+    function on(e) { touch[name] = true; el.classList.add('on'); if (e.cancelable) e.preventDefault(); }
+    function off() { touch[name] = false; el.classList.remove('on'); }
+    el.addEventListener('pointerdown', on);
+    el.addEventListener('pointerup', off);
+    el.addEventListener('pointercancel', off);
+    el.addEventListener('pointerleave', off);
+    el.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  }
+  bindPedal('gas', 'gas');
+  bindPedal('brake', 'brake');
+  document.getElementById('restart').addEventListener('click', reset);
+  canvas.addEventListener('pointerdown', function () { if (crashed) reset(); });
+  window.addEventListener('blur', function () { keys.gas = keys.brake = false; touch.gas = touch.brake = false; });
+
+  // ---------- Física ----------
+  function step(dt, gas, brake) {
+    var ca = Math.cos(car.a), sa = Math.sin(car.a);
+    var Fx = 0, Fy = G, torque = 0, grounded = 0;
+    for (var i = 0; i < 2; i++) {
+      var lx = i === 0 ? -42 : 42, ly = 18;
+      var rx = lx * ca - ly * sa, ry = lx * sa + ly * ca;
+      var wx = car.x + rx, wy = car.y + ry;
+      var pen = wy + WR - terrain(wx);
+      if (pen <= 0) continue;
+      grounded++;
+      var s = slope(wx), len = Math.sqrt(1 + s * s);
+      var nx = s / len, ny = -1 / len, tx = 1 / len, ty = s / len;
+      var depth = pen / len;
+      var vwx = car.vx - car.w * ry, vwy = car.vy + car.w * rx;
+      var vn = vwx * nx + vwy * ny, vt = vwx * tx + vwy * ty;
+      var fn = K * depth - C * vn;
+      if (fn < 0) fn = 0;
+      var ft = -ROLL * vt;
+      if (gas) ft += ENGINE;
+      if (brake) ft += vt > 20 ? -330 : -ENGINE * 0.6;
+      var maxF = MU * fn;
+      ft = clamp(ft, -maxF, maxF);
+      var fwx = fn * nx + ft * tx, fwy = fn * ny + ft * ty;
+      Fx += fwx; Fy += fwy;
+      torque += rx * fwy - ry * fwx;
+    }
+    if (grounded === 0) {
+      if (gas) torque -= LEAN;
+      if (brake) torque += LEAN;
+    }
+    car.vx += Fx * dt; car.vy += Fy * dt;
+    car.w += (torque / INERTIA) * dt;
+    car.w *= (1 - 0.8 * dt);
+    car.x += car.vx * dt; car.y += car.vy * dt; car.a += car.w * dt;
+  }
+
+  function meters() { return Math.max(0, Math.floor((car.x - 150) / 30)); }
+
+  function update(dt) {
+    var gas = keys.gas || touch.gas, brake = keys.brake || touch.brake;
+    if (!crashed) {
+      for (var i = 0; i < 4; i++) step(dt / 4, gas, brake);
+      var ca = Math.cos(car.a), sa = Math.sin(car.a);
+      var hx = car.x + (-8) * ca - (-40) * sa;
+      var hy = car.y + (-8) * sa + (-40) * ca;
+      if (hy + 8 > terrain(hx)) {
+        crashed = true;
+        try { localStorage.setItem('chuleta-best', String(bestMeters)); } catch (e) {}
+      }
+      while (car.x >= SIGN_START + nextSign * SIGN_GAP) {
+        phraseText = PHRASES[nextSign % PHRASES.length];
+        phraseTimer = 3.2;
+        nextSign++;
+      }
+      for (var j = 0; j < coins.length; j++) {
+        var c = coins[j];
+        if (!c.taken && Math.abs(c.x - car.x) < 45 && Math.abs(c.y - car.y) < 55) { c.taken = true; balboas++; }
+      }
+      var m = meters();
+      if (m > bestMeters) bestMeters = m;
+    }
+    if (phraseTimer > 0) phraseTimer -= dt;
+    camX = car.x - 280;
+    camY += ((car.y - 380) - camY) * Math.min(1, 3 * dt);
+  }
+
+  // ---------- Dibujo ----------
+  function rrect(x, y, w, h, r) {
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+  }
+  function centerText(txt, y, size, color, alpha) {
+    ctx.globalAlpha = alpha == null ? 1 : alpha;
+    ctx.font = size + 'px ' + DISPLAY;
+    ctx.fillStyle = color; ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+    ctx.fillText(txt, W / 2, y);
+    ctx.globalAlpha = 1;
+  }
+
+  function draw() {
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#6ebef0'); g.addColorStop(1, '#dcf0ff');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ffdc5a'; ctx.beginPath(); ctx.arc(850, 90, 45, 0, 7); ctx.fill();
+
+    // montañas con parallax
+    ctx.fillStyle = '#78aa8c';
+    ctx.beginPath(); ctx.moveTo(0, H);
+    for (var sx = 0; sx <= W; sx += 8) {
+      var mh = 330 + 55 * Math.sin((sx + camX * 0.25) * 0.006) + 20 * Math.sin((sx + camX * 0.25) * 0.017);
+      ctx.lineTo(sx, mh - camY * 0.2);
+    }
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+
+    // suelo
+    ctx.fillStyle = '#78502d';
+    ctx.beginPath(); ctx.moveTo(0, H + 400);
+    for (sx = 0; sx <= W; sx += 4) ctx.lineTo(sx, terrain(camX + sx) - camY);
+    ctx.lineTo(W, H + 400); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#46aa3c'; ctx.lineWidth = 9; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (sx = 0; sx <= W; sx += 4) {
+      var gy = terrain(camX + sx) - camY + 4;
+      if (sx === 0) ctx.moveTo(sx, gy); else ctx.lineTo(sx, gy);
+    }
+    ctx.stroke();
+
+    // letreros
+    ctx.font = '20px ' + DISPLAY;
+    var kStart = Math.max(0, Math.floor((camX - 300 - SIGN_START) / SIGN_GAP));
+    for (var k = kStart; ; k++) {
+      var wx = SIGN_START + k * SIGN_GAP;
+      if (wx - camX > W + 300) break;
+      var px = wx - camX, py = terrain(wx) - camY;
+      var txt = PHRASES[k % PHRASES.length];
+      var tw = ctx.measureText(txt).width;
+      ctx.fillStyle = '#5a3c1e'; ctx.fillRect(px - 3, py - 100, 6, 100);
+      ctx.fillStyle = '#f0c85a'; rrect(px - tw / 2 - 10, py - 135, tw + 20, 36, 6); ctx.fill();
+      ctx.strokeStyle = '#5a3c1e'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = '#3c1e0a'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(txt, px, py - 117);
+    }
+
+    // balboas
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '16px ' + DISPLAY;
+    for (var i = 0; i < coins.length; i++) {
+      var c = coins[i], cx = c.x - camX, cy = c.y - camY;
+      if (c.taken || cx < -30 || cx > W + 30) continue;
+      ctx.fillStyle = '#ffc800'; ctx.beginPath(); ctx.arc(cx, cy, 12, 0, 7); ctx.fill();
+      ctx.strokeStyle = '#e68a00'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = '#8c5a00'; ctx.fillText('B', cx, cy + 1);
+    }
+
+    // carro (diablo rojo)
+    ctx.save();
+    ctx.translate(car.x - camX, car.y - camY);
+    ctx.rotate(car.a);
+    ctx.fillStyle = '#d22828'; ctx.fillRect(-55, -13, 110, 26);
+    ctx.fillStyle = '#fad23c'; ctx.fillRect(-55, -0.5, 110, 5);
+    ctx.fillStyle = '#961919'; ctx.fillRect(-36, -31, 56, 22);
+    ctx.fillStyle = '#f0be96'; ctx.beginPath(); ctx.arc(-8, -40, 9, 0, 7); ctx.fill();
+    ctx.fillStyle = '#1e1e1e'; ctx.beginPath(); ctx.arc(-5, -43, 3, 0, 7); ctx.fill();
+    var rot = car.x / WR;
+    [-42, 42].forEach(function (lx) {
+      ctx.fillStyle = '#191919'; ctx.beginPath(); ctx.arc(lx, 18, WR, 0, 7); ctx.fill();
+      ctx.fillStyle = '#aaaaaa'; ctx.beginPath(); ctx.arc(lx, 18, WR * 0.5, 0, 7); ctx.fill();
+      ctx.strokeStyle = '#464646'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(lx, 18);
+      ctx.lineTo(lx + Math.cos(rot) * WR * 0.9, 18 + Math.sin(rot) * WR * 0.9); ctx.stroke();
+    });
+    ctx.restore();
+
+    // HUD
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    ctx.font = '30px ' + DISPLAY; ctx.fillStyle = '#26323a';
+    ctx.fillText('Distancia: ' + meters() + ' m', 20, 14);
+    ctx.fillStyle = '#96640a';
+    ctx.fillText('Balboas: B/. ' + balboas, 20, 50);
+    ctx.font = '24px ' + DISPLAY; ctx.fillStyle = '#26323a';
+    ctx.fillText('Mejor: ' + bestMeters + ' m', 20, 86);
+
+    // banner de la frase
+    if (phraseTimer > 0) {
+      var al = Math.min(1, phraseTimer / 0.6);
+      ctx.font = '48px ' + DISPLAY;
+      var bw = ctx.measureText(phraseText).width;
+      ctx.globalAlpha = 0.6 * al; ctx.fillStyle = '#000';
+      rrect((W - bw) / 2 - 28, 118, bw + 56, 84, 22); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.textBaseline = 'alphabetic';
+      centerText(phraseText, 177, 48, '#ffe14a', al);
+    }
+
+    if (meters() < 6 && !crashed) {
+      ctx.textBaseline = 'alphabetic';
+      centerText('Acelera para arrancar, mano', H - 24, 26, '#26323a', 0.85);
+    }
+
+    if (crashed) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 190, W, 190);
+      ctx.textBaseline = 'alphabetic';
+      centerText('¡Chuleta, te volcaste!', 262, 62, '#ff4a3c');
+      centerText(meters() + ' m   |   B/. ' + balboas, 312, 32, '#ffc800');
+      centerText('Toca el juego o pulsa R para reintentar, mano', 355, 24, '#f4ead2');
+    }
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min((now - last) / 1000, 1 / 30);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body></html>
